@@ -818,3 +818,40 @@ passed.
   (1/63 + 1/84 = 2/72 = 1/36).
 - **The new test gives the best-rank-3 chunk the larger id,** so only the best-rank rule puts
   it first. It fails under that mutation.
+
+## Step 7.4: hybrid search (2026-12-01)
+
+`src/rag/retrieve/hybrid.py`: `search_hybrid(conn, client, query, strategy, k=10, candidates=50)`
+takes 50 vector and 50 keyword candidates and returns the top 10 after RRF. It returns a
+`HybridSearch` with:
+- the hits;
+- how many candidates each side supplied;
+- the time of each part: embedding, the vector database query, keyword search and fusion.
+
+Keyword search runs in OR mode, because in AND mode half the questions get no keyword
+candidates (7.2).
+
+**Live check** (`scripts/check_hybrid.py`, every question under both strategies; it prints
+counts and times only, no ranks):
+- **Vector search returns all 50 candidates for every question,** under both strategies. Step
+  6's `ef_search = max(40, 2k)` does its job; at the default 40, fusion would never see
+  candidates 41 to 50.
+- **Keyword search also returns 50 for every question,** because in OR mode most chunks match
+  (7.2).
+- **Embedding takes 0 ms:** all 20 query vectors come from the cache, and the cache file is
+  unchanged. On a cache miss this part is an OpenAI round trip and dominates.
+
+**Latency baseline for Step 8**, on the local container, warm second run (median / max):
+
+| | vector DB | keyword | fusion |
+|---|---|---|---|
+| fixed | 5.6 / 12.4 ms | 10.0 / 19.6 ms | 0.3 / 0.8 ms |
+| structural | 2.9 / 4.0 ms | 10.4 / 28.8 ms | 0.5 / 0.8 ms |
+
+- **Keyword search is the slow side,** at about twice the HNSW query's time. In OR mode it
+  ranks most of the strategy's chunks with `ts_rank_cd` before taking the top 50.
+- **The first, cold run was slower on the vector side:** maxima of 77 and 109 ms while the
+  HNSW index pages loaded. Keyword and fusion times were about the same.
+- **Fusion costs under a millisecond.**
+- **These numbers come from the local container,** not Supabase, where each round trip
+  measured about 300 ms (Step 6).
