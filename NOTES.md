@@ -855,3 +855,156 @@ counts and times only, no ranks):
 - **Fusion costs under a millisecond.**
 - **These numbers come from the local container,** not Supabase, where each round trip
   measured about 300 ms (Step 6).
+
+## Step 7.5: vector vs keyword vs hybrid (2026-12-01)
+
+`scripts/peek_vector.py` became `scripts/peek_retrieval.py`. It runs three modes, both
+strategies and all 20 `questions-v2` questions, with k = 10 for the metrics.
+- **Depth.** Each mode is also fetched to depth 50, which is hybrid's candidate count, so a page
+  just outside the top 10 shows its rank (`21→miss`).
+- **`--show-changes`** prints the hybrid top 10 for each changed question, with every hit's
+  vector and keyword rank.
+- **No API calls:** all query vectors came from the cache, and the cache file is unchanged.
+- **The vector baseline is the k = 10 search,** identical to the 7.0 v2 peek. In 5 of the 40
+  searches, its top 10 differs from the first 10 of a k = 50 search, which runs with
+  `ef_search` 100 instead of 40, so the order of HNSW results depends a little on `ef_search`.
+  Hybrid uses the k = 50 vector list.
+
+| | hit@1 | hit@5 | hit@10 | MRR | recall@10 (multi) |
+|---|---|---|---|---|---|
+| vector, fixed | 11/20 | 16/20 | 18/20 | 0.67 | 0.72 |
+| keyword, fixed | 6/20 | 11/20 | 13/20 | 0.42 | 0.58 |
+| hybrid, fixed | 10/20 | 14/20 | 16/20 | 0.59 | 0.72 |
+| vector, structural | 9/20 | 17/20 | 18/20 | 0.61 | 0.86 |
+| keyword, structural | 8/20 | 12/20 | 12/20 | 0.46 | 0.42 |
+| hybrid, structural | 11/20 | 13/20 | 17/20 | 0.62 | 0.64 |
+
+hit@5 and MRR by type:
+
+| | identifier | paraphrase | multi |
+|---|---|---|---|
+| vector, fixed | 7/7, 0.93 | 3/7, 0.39 | 6/6, 0.69 |
+| keyword, fixed | 5/7, 0.57 | 1/7, 0.18 | 5/6, 0.51 |
+| hybrid, fixed | 5/7, 0.73 | 4/7, 0.36 | 5/6, 0.69 |
+| vector, structural | 7/7, 0.82 | 4/7, 0.22 | 6/6, 0.83 |
+| keyword, structural | 5/7, 0.61 | 2/7, 0.19 | 5/6, 0.62 |
+| hybrid, structural | 6/7, 0.79 | 2/7, 0.32 | 5/6, 0.77 |
+
+**Noise floor.** One question is 5 points of the 20 overall, 14 points within a type of 7, and
+17 points within multi. Only counts are reported below, and a one-question change isn't treated
+as a finding.
+
+**Result: on this set, hybrid is worse than vector search alone.**
+- **Fixed:** hybrid loses 2 questions at hit@5 and 2 at hit@10.
+- **Structural:** hybrid loses 4 questions at hit@5 and 1 at hit@10.
+- **MRR:** it drops on fixed (0.67 to 0.59) and is flat on structural (0.61 to 0.62, within
+  noise).
+- **Multi recall:** the same on fixed (0.72), down on structural (0.86 to 0.64).
+- **Rank changes:** 23 of the 40 question-strategy pairs changed rank or recall. 9 improved,
+  13 got worse, and 1 was mixed.
+
+### Changes, one line each (vector → hybrid: first relevant rank, then recall for multi)
+
+The same mechanism comes up again and again. A chunk that sits in the middle of *both* lists
+beats a chunk that is first in only one: 1/(60+a) + 1/(60+b) beats 1/61 for any a, b up to
+about 60. Keyword search often finds no chunk of the answering page in its top 50, either
+because the question avoids that page's terms by design, or because `ts_rank_cd` has no IDF,
+so a rare word like `ImagePullBackOff` counts no more than "pod". When that happens, vector's
+top page has only one vote.
+
+Fixed:
+- **q01, worse (2 → 7).** Keyword has no `pod-lifecycle.md` chunk in its top 50. Its top hits
+  are generic "default value" chunks (CRDs, namespace CPU defaults, declarative config). Chunks
+  ranked moderately by both lists (`probes.md` v1/kw3, `declarative-config.md` v8/kw2) move
+  above `pod-lifecycle.md` (v2, kw none).
+- **q02, worse (1 → 11, a miss).** `images.md` is absent from keyword's top 50. Keyword ranks
+  `pod-lifecycle.md` and `disruptions.md` first on "pod", "stuck" and "mean", and those chunks,
+  also in vector's 13–34 range, take the top 10.
+- **q08, worse (1 → 4).** `disruptions.md` is not in keyword's top 50: the question avoids
+  "disruption budget" by design. `flow-control.md` (v6/kw3), `replicationcontroller.md` and
+  `zookeeper.md`, present in both lists, move ahead of it.
+- **q11, better (2 → 1).** A `manage-resources-containers.md` chunk at v10/kw8 rises to first,
+  above `assign-memory-resource.md` (v1, kw none).
+- **q12, better (10 → 4).** The `network-policies.md` chunk is in both lists (v10/kw47). But
+  keyword's `disruptions.md` chunks (kw1, 6, 15) take ranks 1–3: noise brought in by keyword
+  search.
+- **q13, worse (7 → 21, a miss).** No autoscaling page is in keyword's top 50: the question
+  avoids "autoscale". "copies", "app" and "traffic" pull `deployment.md`, `scale-intro.md` and
+  `management.md` up.
+- **q15, better (3 → 1; recall 1.00 → 1.00).** A `secret.md` chunk at v4/kw3 moves to first.
+- **q16, better (rank 1 → 1; recall 0.50 → 1.00).** `deployment.md` goes from v17 to second
+  because keyword ranks it first. This is the crowding fix predicted in 7.1.
+- **q17, worse (rank 2 → 2; recall 1.00 → 0.50).** `container-runtimes.md` (v10, kw none)
+  falls to 21. Docker pages present in both lists push it out.
+- **q18, worse (1 → 9; recall 0.33 → 0.33).** "Which Kubernetes objects" makes keyword rank
+  "Objects In Kubernetes" first, and generic object-management pages from both lists fill the
+  top 8. The CronJob task page (v2 in the k = 50 list, kw none) lands at 9.
+- **q20, better (3 → 2; recall 1.00 → 1.00).** An `ingress.md` chunk at v3/kw3 moves up.
+
+Structural:
+- **q01, better (4 → 3).** A `pod-lifecycle.md` chunk at v7/kw50 picks up a little from
+  keyword.
+- **q02, worse (1 → 6).** Same cause as on fixed: `images.md` isn't in keyword's top 50.
+  Chunks from `pod-lifecycle.md`, `pod-failure-policy.md` and `static-pod.md`, in both lists,
+  move above it.
+- **q04, better (2 → 1).** `deployment.md`'s "Rolling Back a Deployment" (v2/kw3) moves above
+  `update-deployment-rolling.md` (v1/kw38).
+- **q08, worse (4 → 9).** Keyword has no `disruptions.md` chunk, as on fixed. Keyword-only
+  chunks (kubeadm high availability, init containers) take slots.
+- **q11, better (3 → 1).** "How Kubernetes applies resource requests and limits" at v7/kw1.
+- **q12, worse (3 → 8).** Keyword's first hit is `disruptions.md` "PodDisruptionBudget
+  example", and chunks from both lists (v27–49) move above `network-policies.md` (v3).
+- **q13, worse (8 → 19, a miss).** As on fixed: no autoscaling page in keyword's top 50, and
+  canary, rolling-update and readiness-probe chunks from both lists fill the top 10.
+- **q14, better (2 → 1).** An `init-containers.md` chunk at v3/kw17.
+- **q15, worse (rank 1 → 1; recall 1.00 → 0.50).** `configmap.md` (v1; kw 18 at best) falls
+  to 16. `secret.md` and encryption pages present in both lists push it out.
+- **q17, mixed (2 → 1; recall 1.00 → 0.50).** The dockershim page rises to first (v2/kw1), but
+  `container-runtimes.md` (v3, kw none) falls to 13.
+- **q18, worse (2 → 8; recall 0.67 → 0.33).** As on fixed, "objects" pages rise.
+  `tasks/_index.md` and the CronJob task page are vector-only and fall to 7 and 8.
+- **q20, worse by one (1 → 2; recall 1.00 → 1.00).** Keyword's `expose-intro.md` (v20/kw3)
+  takes first place.
+
+### The Step 7.1 predictions, checked
+
+1. **Wording misses.**
+   - **Right:** keyword search doesn't help them. q09 and q10 stay misses in all three modes;
+     keyword finds neither `probes.md` nor `taint-and-toleration.md` in its top 50.
+   - **Can't be tested:** "q10 gets worse". It was already outside the top 10.
+   - **Wrong for fixed, by one question:** "paraphrase hit@5 no better than vector". Hybrid
+     paraphrase hit@5 is 4/7 vs 3/7 on fixed (q12), and 2/7 vs 4/7 on structural.
+2. **Crowding.**
+   - **Right:** q16 (fixed) went from recall 0.50 to 1.00, with `deployment.md` from 17 to 2,
+     because keyword ranked it first.
+   - **q19's outcome was right, but the reason was wrong.** `pod-qos.md` stays out, with recall
+     unchanged at 0.50 under both strategies. But on fixed the lists *disagreed*: keyword ranks
+     `pod-qos.md` 4th, vector 26th. Fusion still left it at 21, because `node-pressure-eviction.md`
+     chunks sit high in both lists and outscore it. Disagreement is necessary but not enough.
+3. **Hybrid makes things worse.**
+   - **Right:** identifier MRR drops (0.93 to 0.73 fixed, 0.82 to 0.79 structural). Vector
+     rank-1 pages lose first place (q02 and q08 on fixed; q02, q15's `configmap.md` and q20 on
+     structural). Hybrid MRR is lower on fixed.
+   - **Wrong:** "identifier hit@5 stays 7/7". It fell to 5/7 (fixed) and 6/7 (structural).
+   - **Not the question I picked:** I named q01 and q17. q01 got worse on fixed, and q17 lost
+     recall. But the biggest loss was q02, because of the missing IDF: `ImagePullBackOff` is
+     rare, yet it counts no more than "pod".
+   - **Wrong for fixed:** "hit@10 within one question of 18/20". Fixed fell to 16/20.
+     Structural fell to 17/20, which is within one.
+
+## Step 7.6: tests (2026-12-02)
+
+The guide's seven tests all exist. Four were new or tightened today:
+- **OR mode has `|` and never `&`.** The swap happens in Postgres, so the test reads the tsquery
+  Postgres builds for q01 (via `tsquery_sql(mode)`, now public). It needs the test database
+  rather than nothing.
+- **RRF ties are deterministic** across every ordering of the input lists and across repeated
+  runs. Every chunk in that test ties with another.
+- **A known identifier finds its chunk,** and **AND returns nothing for q01's full wording**
+  while OR finds the chunk that holds the answer.
+- **A finding while writing the identifier test.** Seeded with "Controllers control the state
+  of the cluster", the identifier chunk came *second*: `control` matched twice (0.2) and
+  `terminationgraceperiodsecond` once (0.1). This is the no-IDF mechanism behind q02 in 7.5.
+  It is now pinned by its own test, `test_no_idf_a_repeated_common_word_outranks_a_rare_identifier`.
+  The identifier test uses neutral distractors, and the seed data was not bent to hide the
+  behaviour.
