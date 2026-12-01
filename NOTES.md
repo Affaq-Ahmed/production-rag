@@ -800,3 +800,21 @@ normalisation it ignores chunk length.
   `chunks_strategy_idx` and filtering is cheaper than a bitmap over most of the table, so the
   GIN index only pays off for selective queries.
 - **Not a bug, and not worth forcing.** At this corpus size every plan takes milliseconds.
+
+## Step 7.3: fusion (2026-12-01)
+
+`src/rag/retrieve/fuse.py`: `rrf(lists, k=60, limit=10)` is pure and returns Hits with
+`source="rrf"`, ranked 1..limit.
+- **Ties break by best single rank, then by `chunk_id`.**
+- **Rank is the position in each list,** as in `eval/metrics.py`.
+- **Scores add up as exact `Fraction`s** and become floats only on output, so a tie never
+  depends on the order the lists are passed in. A chunk that appears twice in one list is
+  refused rather than counted twice.
+
+**The guide's tie case never tests the best-rank rule.** In row 1, A and B both have best
+rank 1, so `chunk_id` decides it. In a mutation check that broke ties by id alone, row 1 still
+passed.
+- **A case that does test it:** ranks (3, 24) and (12, 12) tie exactly at k = 60
+  (1/63 + 1/84 = 2/72 = 1/36).
+- **The new test gives the best-rank-3 chunk the larger id,** so only the best-rank rule puts
+  it first. It fails under that mutation.
