@@ -714,3 +714,47 @@ Step 6.9 tables above used the v1 labels with q02 already reworded. Only q18 dif
 | MRR | 0.67 | 0.61 |
 
 Multi questions now reach hit@5 6/6 under both strategies, with MRR 0.69 / 0.83.
+
+## Step 7.1: predictions before any keyword or hybrid run (2026-11-23)
+
+Written before `keyword.py` or fusion exists, from the Step 6.9 peek alone. Checked after the
+runs; a wrong prediction stays here with its result. The baseline is vector search on
+`questions-v2`. Under v2 the wording misses are q09 and q10 (q18's label fix took it out of the
+miss list), and the crowding cases are q16 (fixed) and q19.
+
+**1. Wording misses: keyword search won't help them, and on q10 it will make things worse.**
+- **q09:** `probes.md` never says "freeze", and "restart" is everywhere in the `pod-lifecycle.md`
+  sections that already crowd the vector list. The keyword list should share vector's mistake,
+  so `probes.md` stays outside the hybrid top 10 under both strategies.
+- **q10:** "reserve" stems to the same lexeme as the title of `reserve-compute-resources.md`,
+  while `taint-and-toleration.md` says "dedicate", "nodes" and "users", not "reserve",
+  "machines" or "team". Keyword search should rank the wrong page even higher, and
+  `taint-and-toleration.md` stays outside the top 10.
+- Full-text search matches stems, not meaning. Paraphrase questions are the case it is worst
+  at, so I expect hybrid hit@5 on paraphrase questions to be no better than vector's 3/7 and 4/7.
+
+**2. Crowding: fusion breaks it up only where the two lists disagree.**
+- **q16 (fixed):** the question names both objects, and `deployment.md` says "Deployment" far
+  more often than any StatefulSet page. The keyword list should put a `deployment.md` chunk
+  high, so the lists disagree and RRF lifts `deployment.md` into the top 10 (it is at 17 now).
+  Recall@10 goes from 0.50 to 1.00.
+- **q19:** "evict" and "memory" are the vocabulary of `node-pressure-eviction.md`, the page
+  that already crowds the vector list. The lists should agree, so fusion reinforces the crowding
+  and `pod-qos.md` stays outside the top 10. Recall@10 stays 0.50.
+- **The rule being tested:** RRF can only promote a page that one list ranks well. Where both
+  lists favour the same page, fusion makes the crowding worse.
+
+**3. Hybrid will make some things worse, mostly where vector is already strong.**
+- **Identifier questions have almost no room to improve** (vector hit@5 7/7 under both
+  strategies, MRR 0.93 / 0.82), so the only way to move is down. I expect hit@5 to stay 7/7 but
+  MRR to drop on at least one question.
+- **The likeliest drops are q01 and q17.** Their key term appears on many pages
+  (`terminationGracePeriodSeconds` on about 8, Docker on about 12). Postgres keeps a camelCase
+  name as one token, so every page that mentions the field matches equally well, and
+  `ts_rank_cd` favours pages that repeat it over the one page that explains it.
+- **RRF can push a vector rank-1 page down.** A page that is first in vector and absent from
+  keyword scores 1/(k+1). A page ranked third in both lists scores 2/(k+3), which is higher for
+  any k above 1. I expect at least one question that vector has at rank 1 to drop out of rank
+  1 under hybrid.
+- **Overall prediction:** hybrid hit@10 is within one question of vector's 18/20, and hybrid MRR
+  ends up *lower* than vector MRR on at least one strategy.
