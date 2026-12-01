@@ -1,6 +1,7 @@
 """Reciprocal rank fusion, checked against hand-computed scores written as fractions."""
 
 from fractions import Fraction
+from itertools import permutations
 
 import pytest
 
@@ -90,6 +91,15 @@ def test_chunks_are_identified_by_id_not_text() -> None:
     fused = rrf([same_text, other])
     assert scores(fused) == [(A, float(Fraction(2, 61))), (B, float(Fraction(1, 62)))]
     assert fused[0].text == "same"  # fields come from the first list the chunk appears in
+
+
+def test_ties_come_out_the_same_on_every_run_and_list_order() -> None:
+    # Every chunk here ties with another: A/B at 1/61 + 1/62, C/D at 1/63, E/F at 1/64.
+    lists = [ranked(A, B, C, 6), ranked(B, A, D, 5, source="keyword")]
+    expected = [A, B, C, D, 5, 6]
+    for order in permutations(lists):
+        for _ in range(3):
+            assert [h.chunk_id for h in rrf(list(order))] == expected
 
 
 def test_list_order_does_not_change_the_result() -> None:

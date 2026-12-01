@@ -11,7 +11,7 @@ import pytest
 from psycopg import sql
 
 from rag.ingest.models import Strategy
-from rag.retrieve.keyword import Mode, build_keyword_sql, search_keyword
+from rag.retrieve.keyword import Mode, build_keyword_sql, search_keyword, tsquery_sql
 from rag.retrieve.models import Hit
 
 EXPECTED_SQL = """
@@ -42,7 +42,8 @@ def test_or_is_the_default_mode() -> None:
 
 def test_keyword_sql_strategy_is_a_literal_and_only_q_and_k_are_parameters() -> None:
     rendered = build_keyword_sql("structural").as_string(None)
-    assert "'structural'" in rendered
+    assert "where c.strategy = 'structural'\n" in rendered
+    assert "  and c.tsv @@ q\n" in rendered  # the match the GIN index serves
     assert re.findall(r"%\(?\w*\)?s", rendered) == ["%(q)s", "%(k)s"]
     assert "order by score desc" in rendered
 
@@ -169,6 +170,71 @@ def test_only_the_requested_strategy_is_searched(conn: psycopg.Connection[Any]) 
     _seed(conn, [("fixed", "quokkapod in fixed"), ("structural", "quokkapod in structural")])
     assert [hit.text for hit in search_keyword(conn, "quokkapod", "structural")] == [
         "quokkapod in structural"
+    ]
+
+
+Q01 = (
+    "What is the default value of terminationGracePeriodSeconds, and what happens when it runs out?"
+)
+
+
+def _tsquery_text(conn: psycopg.Connection[Any], mode: Mode, question: str) -> str:
+    row = conn.execute(sql.SQL("select ({})::text").format(tsquery_sql(mode)), {"q": question})
+    found = row.fetchone()
+    assert found is not None
+    return str(found[0])
+
+
+def test_or_mode_tsquery_has_only_or_operators(conn: psycopg.Connection[Any]) -> None:
+    # The swap happens in Postgres, so the string worth checking is the one Postgres builds.
+    or_query = _tsquery_text(conn, "or", Q01)
+    assert "|" in or_query and "&" not in or_query
+    assert or_query.count("|") == _tsquery_text(conn, "and", Q01).count("&")
+
+
+IDENTIFIER_CHUNK = "Set terminationGracePeriodSeconds in the Pod spec."
+
+
+def test_a_known_identifier_finds_its_chunk(conn: psycopg.Connection[Any]) -> None:
+    _seed(
+        conn,
+        [
+            ("fixed", "Pods run on nodes."),
+            ("fixed", IDENTIFIER_CHUNK),
+            ("fixed", "Access control decides who can call the API."),
+        ],
+    )
+    hits = search_keyword(conn, "What does terminationGracePeriodSeconds control?", "fixed")
+    assert hits[0].text == IDENTIFIER_CHUNK
+    assert "Pods run on nodes." not in [h.text for h in hits]
+
+
+def test_no_idf_a_repeated_common_word_outranks_a_rare_identifier(
+    conn: psycopg.Connection[Any],
+) -> None:
+    # Expected behaviour, not a bug: ts_rank_cd is BM25-like, not BM25, and has no inverse
+    # document frequency. "Controllers control" matches the stem `control` twice (0.2), the
+    # identifier once (0.1). This is how q02 lost images.md in Step 7.5 (NOTES.md).
+    _seed(
+        conn,
+        [("fixed", "Controllers control the state of the cluster."), ("fixed", IDENTIFIER_CHUNK)],
+    )
+    hits = search_keyword(conn, "What does terminationGracePeriodSeconds control?", "fixed")
+    assert [h.text for h in hits] == [
+        "Controllers control the state of the cluster.",
+        IDENTIFIER_CHUNK,
+    ]
+    assert hits[0].score == pytest.approx(2 * hits[1].score)
+
+
+def test_and_finds_nothing_for_a_long_question_that_or_answers(
+    conn: psycopg.Connection[Any],
+) -> None:
+    # The chunk holds the answer but not "value", "happens" or "runs", which AND also demands.
+    _seed(conn, [("fixed", "terminationGracePeriodSeconds defaults to 30 seconds.")])
+    assert search_keyword(conn, Q01, "fixed", mode="and") == []
+    assert [h.text for h in search_keyword(conn, Q01, "fixed", mode="or")] == [
+        "terminationGracePeriodSeconds defaults to 30 seconds."
     ]
 
 

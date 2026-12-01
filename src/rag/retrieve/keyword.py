@@ -36,8 +36,6 @@ def build_keyword_sql(strategy: Strategy, mode: Mode = "or") -> sql.Composed:
       and the same query always returns the same list.
     """
     _check_strategy(strategy)
-    if mode not in get_args(Mode):
-        raise ValueError(f"unknown mode {mode!r}")
     return sql.SQL(
         "select c.id, d.path, c.heading_path, c.text,\n"
         "       ts_rank_cd(c.tsv, q) as score\n"
@@ -48,7 +46,15 @@ def build_keyword_sql(strategy: Strategy, mode: Mode = "or") -> sql.Composed:
         "  and c.tsv @@ q\n"
         "order by score desc, c.id\n"
         "limit %(k)s"
-    ).format(tsquery=sql.SQL(_TSQUERY[mode]), strategy=sql.Literal(strategy))
+    ).format(tsquery=tsquery_sql(mode), strategy=sql.Literal(strategy))
+
+
+def tsquery_sql(mode: Mode) -> sql.SQL:
+    """The tsquery expression for `mode`, with %(q)s as the question. Used by the search, and
+    by tests that look at the tsquery Postgres actually builds."""
+    if mode not in get_args(Mode):
+        raise ValueError(f"unknown mode {mode!r}")
+    return sql.SQL(_TSQUERY[mode])
 
 
 def search_keyword(
