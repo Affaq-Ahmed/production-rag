@@ -758,3 +758,45 @@ miss list), and the crowding cases are q16 (fixed) and q19.
   1 under hybrid.
 - **Overall prediction:** hybrid hit@10 is within one question of vector's 18/20, and hybrid MRR
   ends up *lower* than vector MRR on at least one strategy.
+
+## Step 7.2: keyword search and the AND trap (2026-12-01)
+
+**The container moved to port 5434.** `etsy-finance-dev`, another project's Postgres, had
+taken 127.0.0.1:5433 while `prag-db` was stopped, so `prag-db` could not start. It was
+recreated on 127.0.0.1:5434 with the same `prag-data` volume, and both URLs in `.env` now use
+5434. The data survived: 446 documents and all 6,364 chunks embedded. Nothing ran against 5433.
+
+`src/rag/retrieve/keyword.py`: `search_keyword(conn, query, strategy, k=10, mode="or")`
+returns `list[Hit]` with `source="keyword"` and `ts_rank_cd` as the score (higher is better).
+`ts_rank_cd` is BM25-like, not BM25. It has no inverse document frequency, and at the default
+normalisation it ignores chunk length.
+- **The OR query.** `websearch_to_tsquery`'s `&` are swapped for `|`, and ranking does the
+  rest. Phrases keep their `<->`.
+- **A known hole: negation.** A `-word` in the query becomes `| !'word'`, which matches almost
+  every chunk. None of the 20 questions has one.
+- **Ties.** `c.id` breaks ties in `ts_rank_cd`, so the same query always returns the same list.
+
+**The AND trap, measured** (`scripts/keyword_and_trap.py`, which prints counts only):
+
+| | AND: questions with zero rows | OR: questions with zero rows | OR: median matching chunks |
+|---|---|---|---|
+| fixed | 10/20 | 0/20 | 1,650 of 2,227 (74%) |
+| structural | 13/20 | 0/20 | 2,387 of 4,137 (58%) |
+
+- **In AND mode, keyword search gives up on half the set or more.** It returns nothing for
+  q01 and q05, identifier questions with an exact field or term, under both strategies, and
+  for q02 under structural. Hybrid with AND would quietly be vector search alone on those.
+- **Structural is hit harder** (13 vs 10). Its chunks are smaller, so fewer of a question's
+  stems land in the same chunk.
+- **OR has the opposite problem.** It never returns zero rows, but it matches most of the
+  table, because stems like "run", "default" and "pod" are everywhere. Selection is left
+  entirely to `ts_rank_cd`, which can't tell a rare stem from a common one.
+
+**Query plans (`explain analyze`, q01).**
+- **AND uses the index:** `Bitmap Index Scan on chunks_tsv_idx`, then a `Bitmap Heap Scan`,
+  with the strategy as a filter.
+- **OR doesn't use the index, and that is the planner being right.** q01's OR query matches
+  1,835 of 2,227 fixed chunks. Reading every chunk of the strategy through
+  `chunks_strategy_idx` and filtering is cheaper than a bitmap over most of the table, so the
+  GIN index only pays off for selective queries.
+- **Not a bug, and not worth forcing.** At this corpus size every plan takes milliseconds.
