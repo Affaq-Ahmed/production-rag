@@ -1008,3 +1008,63 @@ The guide's seven tests all exist. Four were new or tightened today:
   It is now pinned by its own test, `test_no_idf_a_repeated_common_word_outranks_a_rare_identifier`.
   The identifier test uses neutral distractors, and the seed data was not bent to hide the
   behaviour.
+
+## Step 8.1: reranking predictions, before any reranking run (2026-12-02)
+
+Written before `rerank()` has a body or any reranked result exists. They are based on the
+Step 7.5 runs (50-candidate pools) and chunk lengths from ingestion; nothing has been reranked.
+To be checked in Step 8.5; a wrong prediction stays here with its result.
+
+**Setup.** Model `cross-encoder/ms-marco-MiniLM-L-6-v2` at revision `233902d`, on CPU. Pools
+of 50 candidates:
+- **vector + rerank:** vector's top 50.
+- **hybrid + rerank:** the fused top 50.
+
+Eight rows: vector, hybrid, vector + rerank and hybrid + rerank, on both strategies.
+
+**The pool ceiling.** A reranker can only reorder its pool, so a labelled page missing from the
+pool stays missed. From the 7.5 pools:
+
+| Question | Labelled page | In the pool? |
+|---|---|---|
+| q10 | `taint-and-toleration.md` | none of the 4 pools |
+| q09 | `probes.md` | only structural vector, at 39 |
+| q13 | `horizontal-pod-autoscale.md` | structural only (vector 13, hybrid 27); the walkthrough page is in all 4 |
+| q18 | `cron-jobs.md` | only fixed vector, at 49 |
+| q19 | `pod-qos.md` | fixed only (vector 26, hybrid 21) |
+
+So the most each reranked row can reach at hit@10 is 18/20, except vector + rerank on
+structural, which can reach 19/20.
+
+**Predictions:**
+1. **Reranking recovers pages that fusion buried, when they are in the pool.**
+   - **q02:** `images.md` (hybrid pool 11 fixed, 6 structural; vector 1) returns to the top 3
+     in all four reranked rows. Its chunk is the ImagePullBackOff section itself.
+   - **q08 and q13:** they return to the top 10 under hybrid + rerank on both strategies. q08's
+     `disruptions.md` is at 4 and 9; q13's walkthrough at 21 and 19.
+   - **Identifier hit@5 goes back to 7/7** in every reranked row.
+2. **The pool ceiling holds.**
+   - **q10** stays missed in every row.
+   - **q09** stays missed everywhere except, possibly, vector + rerank on structural (`probes.md`
+     at 39). I predict it *does* come back into that row's top 10: a cross-encoder reading
+     "running but unable to make progress" next to "freezes … restart automatically" is the
+     paraphrase case it is built for. Low confidence.
+3. **The control: keyword candidates add nothing measurable once a reranker judges them.**
+   - **On hit@5 and MRR,** vector + rerank ≥ hybrid + rerank, by at most one question.
+   - **Why:** the hybrid pool swaps vector candidates for keyword ones, and the 7.5 detail shows
+     those are mostly generic matches ("objects", "default value", "pod"). It also pushes some
+     answering pages deeper or out (q09's `probes.md`, q18's `cron-jobs.md`).
+4. **Reranking beats no reranking, against the stronger baseline too.**
+   - hybrid + rerank beats hybrid by at least 2 questions at hit@5 on each strategy.
+   - Against vector alone, the gain is smaller and mostly in paraphrase MRR.
+5. **Crowding isn't fixed.** The reranker scores each chunk on its own, so several chunks of
+   one strong page can still fill the top 10. Multi recall@10 doesn't rise systematically. q19
+   stays at 0.50 on structural, where `pod-qos.md` isn't in the pool.
+6. **Truncation is mostly a fixed-chunk problem.**
+   - **Fixed:** chunks are 500 cl100k tokens (median 500). WordPiece usually needs more tokens
+     than cl100k for this text, and the query and heading add more, so over 80% of fixed pairs
+     exceed 512 and lose their tail.
+   - **Structural:** median 176 and 90th percentile 451 tokens, so under 25% exceed 512.
+7. **Reranking dominates latency.** 50 pairs per query on CPU: p50 of 150–400 ms, against
+   about 15 ms for vector, keyword and fusion together (7.4). That is 10 to 25 times the rest of
+   the search.
