@@ -100,7 +100,9 @@ data/              # corpus checkout — git-ignored, never commit
   parameter can stop Postgres from using the partial index.
 - Use the Supabase **session pooler** (port 5432), never the transaction pooler (6543).
 - Call `register_vector(conn)` after connecting, and pass embeddings as `pgvector.Vector(values)`.
-  A plain Python list is sent as a Postgres array, not a vector. numpy is not a dependency.
+  A plain Python list is sent as a Postgres array, not a vector. numpy is installed
+  transitively by sentence-transformers; don't use it in our code. Pass embeddings as
+  pgvector.Vector.
 
 ## 8. Domain gotchas — read before touching ingestion or retrieval
 
