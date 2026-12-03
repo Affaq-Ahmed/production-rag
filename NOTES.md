@@ -717,7 +717,8 @@ Multi questions now reach hit@5 6/6 under both strategies, with MRR 0.69 / 0.83.
 
 ## Step 7.1: predictions before any keyword or hybrid run (2026-11-23)
 
-Written before `keyword.py` or fusion exists, from the Step 6.9 peek alone. Checked after the
+Drafted by the agent, committed before results (the student didn't edit them). Written before
+`keyword.py` or fusion exists, from the Step 6.9 peek alone. Checked after the
 runs; a wrong prediction stays here with its result. The baseline is vector search on
 `questions-v2`. Under v2 the wording misses are q09 and q10 (q18's label fix took it out of the
 miss list), and the crowding cases are q16 (fixed) and q19.
@@ -1011,7 +1012,9 @@ The guide's seven tests all exist. Four were new or tightened today:
 
 ## Step 8.1: reranking predictions, before any reranking run (2026-12-02)
 
-Written before `rerank()` has a body or any reranked result exists. They are based on the
+Drafted by the agent, committed before results (the student didn't edit them; the student
+writes at least the headline prediction in Step 9). Written before `rerank()` has a body or
+any reranked result exists. They are based on the
 Step 7.5 runs (50-candidate pools) and chunk lengths from ingestion; nothing has been reranked.
 To be checked in Step 8.5; a wrong prediction stays here with its result.
 
@@ -1233,6 +1236,9 @@ Totals:
 
 ### The Step 8.1 predictions, checked
 
+The predictions were drafted by the agent and committed before results (`e5f1fec` precedes
+`2684d7a` and every reranked run).
+
 1. **Mostly right: buried pages come back when they are in the pool.**
    - q02's `images.md` is in the top 3 of all four reranked rows (2, 2, 1, 1).
    - Identifier hit@5 is 7/7 in every reranked row.
@@ -1263,3 +1269,26 @@ Totals:
 7. **Latency: wrong by about 5 times.** I predicted a p50 of 150–400 ms; it was 1.5–2.3 s.
    The ratio was larger too: roughly 40 times the searches, not 10–25. Long fixed pairs filling
    512 tokens make it worse.
+
+### Limitations recorded before Step 9
+
+**Truncation limits the fixed-chunk reranked results.**
+- **The size of the problem.** The reranker cuts off 72% (vector pool) and 81% (fused pool)
+  of fixed-chunk pairs, against 10% and 23% on structural.
+- **The cause.** Its WordPiece tokenizer splits code and YAML into many more pieces than
+  `cl100k_base`, so a 500-token fixed chunk plus the query runs past 512.
+- **What it means.** On fixed chunks the reranker mostly judges partial text, and anything
+  past the cut-off point is never seen.
+- **Treat the fixed-chunk reranked rows as "reranking on truncated text",** not as a clean
+  measure of reranking.
+- **Not fixed now.** Changing chunking or scoring because of these results would be tuning on
+  the test set.
+- **Week 4 experiment.** Score each chunk in overlapping 512-token windows and keep the best
+  window's score. Run it on a fresh question set or with the change decided in advance.
+
+**Latency rules out reranking 50 candidates on CPU in production.**
+- **The numbers.** p50 is 1.5–2.3 s per query and the slowest is 3.5 s, measured on a MacBook
+  CPU on battery. The searches take about 40 ms.
+- **Options for later:** a smaller pool (e.g. 20, which also narrows what reranking can
+  recover); an ONNX or quantized model; or a GPU. Each needs its own measurement, and a
+  smaller pool needs a recall check against the 50-candidate results.
