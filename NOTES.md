@@ -1068,3 +1068,198 @@ structural, which can reach 19/20.
 7. **Reranking dominates latency.** 50 pairs per query on CPU: p50 of 150–400 ms, against
    about 15 ms for vector, keyword and fusion together (7.4). That is 10 to 25 times the rest of
    the search.
+
+## Step 8.5: reranking results (2026-12-03)
+
+`scripts/peek_retrieval.py` now also runs vector + rerank and hybrid + rerank. Each reranks a
+pool of 50: vector's top 50, or the fused top 50. Keyword stays in the output for context, so
+there are ten rows, which include the eight planned. The model is
+`cross-encoder/ms-marco-MiniLM-L-6-v2` at revision `233902d`, on CPU, loaded once, with one
+warm-up call before any timing.
+- **No API calls:** all query vectors came from the cache, and the cache file is unchanged.
+- **Deterministic:** two full runs produced identical rankings.
+
+| | hit@1 | hit@5 | hit@10 | MRR | recall@10 (multi) |
+|---|---|---|---|---|---|
+| vector, fixed | 11/20 | 16/20 | 18/20 | 0.67 | 0.72 |
+| hybrid, fixed | 10/20 | 14/20 | 16/20 | 0.59 | 0.72 |
+| vector + rerank, fixed | 10/20 | 16/20 | 17/20 | 0.64 | 0.86 |
+| hybrid + rerank, fixed | 10/20 | 16/20 | 17/20 | 0.65 | 0.86 |
+| vector, structural | 9/20 | 17/20 | 18/20 | 0.61 | 0.86 |
+| hybrid, structural | 11/20 | 13/20 | 17/20 | 0.62 | 0.64 |
+| vector + rerank, structural | 12/20 | 15/20 | 16/20 | 0.68 | 0.72 |
+| hybrid + rerank, structural | 12/20 | 15/20 | 16/20 | 0.66 | 0.72 |
+
+hit@5 and MRR by type:
+
+| | identifier | paraphrase | multi |
+|---|---|---|---|
+| vector, fixed | 7/7, 0.93 | 3/7, 0.39 | 6/6, 0.69 |
+| hybrid, fixed | 5/7, 0.73 | 4/7, 0.36 | 5/6, 0.69 |
+| vector + rerank, fixed | 7/7, 0.76 | 3/7, 0.35 | 6/6, 0.83 |
+| hybrid + rerank, fixed | 7/7, 0.76 | 3/7, 0.38 | 6/6, 0.83 |
+| vector, structural | 7/7, 0.82 | 4/7, 0.22 | 6/6, 0.83 |
+| hybrid, structural | 6/7, 0.79 | 2/7, 0.32 | 5/6, 0.77 |
+| vector + rerank, structural | 7/7, 0.93 | 2/7, 0.24 | 6/6, 0.89 |
+| hybrid + rerank, structural | 7/7, 0.93 | 2/7, 0.21 | 6/6, 0.89 |
+
+Noise floor as in 7.5: one question is 5 points overall and 14 within a type of 7. Counts below.
+
+**Results**
+1. **Reranking repairs what fusion broke.**
+   - hybrid + rerank beats hybrid by 2 questions at hit@5 on both strategies.
+   - Identifier hit@5 goes back to 7/7 in every reranked row.
+2. **Reranking doesn't beat vector search alone.**
+   - **Fixed:** hit@5 is the same (16/20). hit@10 drops by one question, which is noise. MRR
+     falls from 0.67 to 0.64–0.65. Multi recall rises from 0.72 to 0.86.
+   - **Structural:** hit@5 and hit@10 both drop by 2 questions (q08 and q13, both
+     paraphrase), while MRR rises from 0.61 to 0.66–0.68 and multi recall falls from 0.86 to
+     0.72.
+3. **The control: once reranked, keyword candidates add nothing measurable.**
+   - vector + rerank and hybrid + rerank have identical hit@1, hit@5 and hit@10 on both
+     strategies, and MRR within 0.02.
+   - Whatever keyword search contributes before reranking, the reranker rescores it away.
+4. **Where reranking loses: paraphrase questions whose words point at a neighbouring page.**
+   - q08 gets worse in all four reranked rows. q13 drops out of the vector rows' top 10 and
+     stays out of the hybrid rows'.
+   - In both, every candidate scores low (q08 between −3.9 and −8.9), so the model isn't
+     confident about any of them. It prefers pages that share the question's words:
+     "maintenance" and "copies" for q08, "scaling" and "copies" for q13.
+
+**Truncation** (pairs over the model's 512-token limit, so the end of the chunk is cut off):
+
+| pool | fixed | structural |
+|---|---|---|
+| vector top 50 | 719/1,000 (72%) | 96/1,000 (10%) |
+| fused top 50 | 814/1,000 (81%) | 231/1,000 (23%) |
+
+- **Fixed chunks** are mostly exactly 500 cl100k tokens, and WordPiece needs more tokens than
+  that for the same text, so most fixed pairs are cut off.
+- **The fused pool has more truncated pairs** than the vector pool on both strategies, because
+  keyword search favours longer chunks with more matching words.
+
+**Reranking latency** (50 pairs per query, CPU, warm model, the 20 questions per row;
+`perf_counter` around the `rerank()` call only):
+
+| | p50 | p95 | max |
+|---|---|---|---|
+| vector + rerank, fixed | 2,275 ms | 2,776 ms | 3,070 ms |
+| hybrid + rerank, fixed | 2,068 ms | 2,738 ms | 3,438 ms |
+| vector + rerank, structural | 1,453 ms | 1,805 ms | 2,356 ms |
+| hybrid + rerank, structural | 1,591 ms | 2,558 ms | 3,482 ms |
+
+- **With 20 queries per row, p95 is the 19th-smallest value,** so treat it as "a slow query",
+  not a stable tail. Across four runs the p50s ranged from 1.2 to 2.3 s.
+- **Reranking is the whole latency.** In a traced run of all 80 query and strategy
+  combinations, the searches took 3.4 s in total, about 40 ms per query for vector, keyword and
+  hybrid together. Reranking took 134 s, about 1.7 s per query: roughly 40 times the searches.
+- **Fixed pools are slower,** because long fixed pairs fill the 512-token window, while
+  structural ones are shorter.
+- **Measured on a MacBook on battery.** On mains power the numbers may be lower.
+
+**Why a full run took 25–53 minutes of wall time for about 2.5 minutes of work.**
+- **The symptom.** The timed sections never grew. A traced run of the same code took 144 s.
+  A run that dumped its Python stack every 30 s wrote 4 dumps in 32 minutes.
+- **The power log explains it.** The Mac was on battery in Deep Idle sleep, waking for 20–30 s
+  at a time ("DarkWake … Sleep Service Back to Sleep … Using Batt"). The process ran only
+  during those wakes.
+- **Not a code problem.** Rankings were identical across all four full runs. `perf_counter`
+  and the faulthandler timer stop while the machine sleeps, which is why the timings stayed
+  consistent while wall time ballooned.
+- **The fix.** Run long jobs under `caffeinate -i`. It is now in the script's usage line.
+
+### Changes, one line each
+
+Each line compares a reranked row with its own pool (vector → vector + rerank, hybrid →
+hybrid + rerank): first relevant rank, then recall@10 for multi questions. "pool n" is where
+the hit came from in the 50-candidate pool.
+
+- **q01, better than hybrid.** Fixed: vector 2 → 2, hybrid 7 → 2. Structural: vector 4 → 2,
+  hybrid 3 → 2. The "Configuration fields" chunk of `probes.md`, which mentions
+  `terminationGracePeriodSeconds`, scores first (4.25–4.53); `pod-lifecycle.md`'s Pod
+  Termination Flow is second.
+- **q02, recovered.** Fixed: vector 1 → 2, hybrid 11 (a miss) → 2. Structural: vector 1 → 1,
+  hybrid 6 → 1.
+  - Structural's "Images › Updating images › ImagePullBackOff" scores 5.80.
+  - On fixed, `debug-pods.md` (3.21) edges ahead of `images.md` (2.54).
+- **q03, q05, q06, q07: unchanged** at rank 1 everywhere.
+- **q04, mixed.** Fixed: vector 1 → 3, hybrid 1 → 3. Structural: vector 2 → 1, hybrid 1 → 1.
+  - On fixed, `update-deployment-rolling.md` (5.86) and the rolling-update tutorial (5.11)
+    outscore every `deployment.md` chunk.
+  - On structural, "Rolling Back to a Previous Revision" scores 5.97 and moves to first.
+- **q08, worse in every row.** Fixed: vector 1 → 8, hybrid 4 → 8. Structural: vector 4 → 25
+  (a miss), hybrid 9 → 29 (a miss). All scores are negative. ZooKeeper's "Surviving
+  maintenance" and "Updating your application without an outage" outrank `disruptions.md`.
+- **q09, still missed.** In structural vector + rerank, `probes.md` rises from pool 39 to 12,
+  closer but still outside the top 10. It isn't in the other pools.
+- **q10, still missed:** it is in no pool.
+- **q11, better.** Fixed: vector 2 → 1, hybrid 1 → 1. Structural: vector 3 → 1, hybrid 1 → 1.
+  "Requests and limits" (6.20) leads on structural.
+- **q12, mixed.** Fixed: vector 10 → 3, hybrid 4 → 2 (better). Structural: vector 3 → 6,
+  hybrid 8 → 9 (worse). "Accessing the MySQL instance" scores highest (4.8–5.1) on the words
+  "database pod", above `network-policies.md`.
+- **q13, worse.** Vector falls out of the top 10: fixed 7 → 31, structural 8 → 23. Hybrid was
+  already a miss and falls further: fixed 21 → 29, structural 19 → 25. `management.md`, `scale-intro.md` and manual scaling
+  outrank both autoscaling pages, including structural's `horizontal-pod-autoscale.md`, which
+  was in the pool.
+- **q14, worse in hybrid, structural:** 1 → 3. A configuration index chunk, "Init container
+  helper", and the init-container task page move above `init-containers.md`. Vector is
+  unchanged.
+- **q15, better.**
+  - Fixed: vector 3 → 1, with `configmap.md` (pool 3) first; recall stays 1.00.
+  - Structural hybrid: recall 0.50 → 1.00, with `configmap.md` going from pool 16 to rank 1.
+- **q16, worse on recall: crowding.** Fixed hybrid: 1.00 → 0.50. Structural: vector
+  1.00 → 0.50, hybrid 1.00 → 0.50. Several `statefulset.md` chunks and StatefulSet tutorials
+  fill the top 10, and `deployment.md` drops out.
+- **q17, better on recall.**
+  - Fixed hybrid: 0.50 → 1.00, with `container-runtimes.md` going from 21 to 4.
+  - Structural: vector rank 2 → 3 with recall unchanged at 1.00; hybrid rank 1 → 3 but recall
+    0.50 → 1.00.
+- **q18, better on rank.** Every row puts the CronJob task page first: fixed hybrid 9 → 1,
+  structural vector 2 → 1, structural hybrid 8 → 1.
+  - Recall: fixed vector 0.33 → 0.67 and fixed hybrid 0.33 → 0.67 (`job.md` comes in at 10).
+    Structural vector 0.67 → 0.33, because `job.md` drops out of the top 10.
+- **q19, better on fixed recall.** Vector and hybrid both go from 0.50 to 1.00: `pod-qos.md`
+  moves from pool 26 to 5 and from pool 21 to 3. On structural it is unchanged, because
+  `pod-qos.md` isn't in either pool.
+- **q20, better.** Fixed: vector 3 → 2. Structural: hybrid 2 → 1. "What is Ingress?" scores
+  5.25.
+
+Totals:
+- **First relevant rank in the top 10:** across the 80 rows (question, strategy and pool),
+  reranking improved 16, worsened 14 and left 50 unchanged. This was counted from the output,
+  with a miss counting as worse than any rank.
+- **Multi recall:** 7 rows rose and 4 fell.
+
+### The Step 8.1 predictions, checked
+
+1. **Mostly right: buried pages come back when they are in the pool.**
+   - q02's `images.md` is in the top 3 of all four reranked rows (2, 2, 1, 1).
+   - Identifier hit@5 is 7/7 in every reranked row.
+   - **Wrong:** "q08 and q13 return to the top 10 under hybrid + rerank".
+     - q08 got worse in all four reranked rows.
+     - q13 dropped out of the top 10 in both vector + rerank rows, and its hybrid rows stayed
+       misses.
+2. **Pool ceiling: right for q10; my q09 call was wrong.**
+   - q10 stays missed.
+   - q09 *did* move under structural vector + rerank, from 39 to 12, but not into the top 10.
+   - No reranked row went above the ceiling. The best was 17/20 hit@10, which doesn't reach
+     the ceiling.
+3. **The control: right.** Keyword candidates add nothing measurable once reranked: identical
+   hit@k on both strategies, and MRR within 0.02.
+4. **Half right.**
+   - **Right:** hybrid + rerank beats hybrid by 2 questions at hit@5 on both strategies.
+   - **Wrong:** "against vector alone, a smaller gain, mostly in paraphrase MRR". There is no
+     gain over vector alone. Structural hit@5 and hit@10 both fall by 2 questions, and
+     paraphrase MRR moves by under 0.05.
+5. **Mostly wrong.**
+   - **Right:** crowding still happens (q16 loses `deployment.md` in three rows), and q19
+     stays at 0.50 on structural.
+   - **Wrong:** "multi recall doesn't rise systematically". On fixed it rose from 0.72 to 0.86
+     in both reranked rows (q17, q18, q19). On structural it fell from 0.86 to 0.72.
+6. **Truncation: right in direction, a little high on fixed.**
+   - Fixed: 72% (vector pool) and 81% (fused pool), against my "over 80%".
+   - Structural: 10% and 23%, against my "under 25%".
+7. **Latency: wrong by about 5 times.** I predicted a p50 of 150–400 ms; it was 1.5–2.3 s.
+   The ratio was larger too: roughly 40 times the searches, not 10–25. Long fixed pairs filling
+   512 tokens make it worse.
